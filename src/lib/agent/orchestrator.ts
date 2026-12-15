@@ -37,6 +37,17 @@ export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const GEMINI_MODEL = "gemini-2.5-flash";
 export const MAX_TURNS = 6;
 
+/**
+ * Resolve the OpenAI-compatible DeepSeek client configuration at call time so
+ * operators can point the agent at custom proxy providers (e.g. tokenai.id)
+ * via DEEPSEEK_BASE_URL / DEEPSEEK_MODEL without rebuilding.
+ */
+export function getDeepSeekConfig(): { baseURL: string; model: string } {
+  const baseURL = (process.env.DEEPSEEK_BASE_URL?.trim() || DEEPSEEK_BASE_URL).replace(/\/+$/, "");
+  const model = process.env.DEEPSEEK_MODEL?.trim() || DEEPSEEK_MODEL;
+  return { baseURL: baseURL || DEEPSEEK_BASE_URL, model };
+}
+
 const SYSTEM_INSTRUCTION = `You are AuditFlow Agent, an autonomous vendor and tax compliance auditor for an Indonesian B2B finance operations team. You reason over deterministic tool results and NEVER invent numbers, tax rates, NPWP status, contract terms, or anomalies.
 
 MANDATORY AUDIT PROCEDURE
@@ -248,154 +259,308 @@ export type AgentErrorCode =
   | "AGENT_DID_NOT_STAGE"
   | "AGENT_INTERNAL_ERROR";
 
+export interface UpstreamErrorDetails {
+  upstreamStatus?: number | null;
+  upstreamMessage?: string | null;
+  rawUpstreamError?: string | null;
+}
+
 export class AgentOrchestratorError extends Error {
   public readonly code: AgentErrorCode;
   public readonly httpStatus: number;
   public readonly hint: string;
+  /** Exact HTTP status code returned by the upstream provider, when one was received. */
+  public readonly upstreamStatus: number | null;
+  /** Exact error message reported by the upstream provider, when one was received. */
+  public readonly upstreamMessage: string | null;
+  /** Raw serialized upstream error payload for debugging / trace logs. */
+  public readonly rawUpstreamError: string | null;
 
-  constructor(code: AgentErrorCode, message: string, httpStatus: number, hint: string) {
+  constructor(
+    code: AgentErrorCode,
+    message: string,
+    httpStatus: number,
+    hint: string,
+    details?: UpstreamErrorDetails,
+  ) {
     super(message);
     this.name = "AgentOrchestratorError";
     this.code = code;
     this.httpStatus = httpStatus;
     this.hint = hint;
+    this.upstreamStatus = details?.upstreamStatus ?? null;
+    this.upstreamMessage = details?.upstreamMessage ?? null;
+    this.rawUpstreamError = details?.rawUpstreamError ?? null;
   }
 }
 
-function extractErrorText(error: unknown): string {
-  if (error instanceof Error) {
-    const extra = error as Error & {
-      status?: unknown;
-      code?: unknown;
-      type?: unknown;
-      response?: unknown;
-      cause?: unknown;
-      error?: unknown;
-    };
-    const chunks: string[] = [error.name, error.message];
-    if (extra.status !== undefined) chunks.push(String(extra.status));
-    if (extra.code !== undefined) chunks.push(String(extra.code));
-    if (extra.type !== undefined) chunks.push(String(extra.type));
-    for (const key of ["response", "cause", "error"] as const) {
-      const value = extra[key];
-      if (value === undefined || value === null) continue;
-      if (value instanceof Error) {
-        chunks.push(extractErrorText(value));
-      } else {
-        try {
-          chunks.push(JSON.stringify(value));
-        } catch {
-          chunks.push(String(value));
-        }
-      }
-    }
-    try {
-      chunks.push(JSON.stringify(error, Object.getOwnPropertyNames(error)));
-    } catch {
-      // Ignore non-serializable error objects; message/name are already captured.
-    }
-    return chunks.join(" ");
-  }
+interface UpstreamErrorInfo {
+  status: number | null;
+  message: string | null;
+  raw: string;
+  code: string | null;
+  type: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function safeJsonStringify(value: unknown): string {
   try {
-    return JSON.stringify(error);
+    const serialized = JSON.stringify(value);
+    return typeof serialized === "string" ? serialized : String(value);
   } catch {
-    return String(error);
+    return String(value);
   }
 }
 
-function getErrorStatus(error: unknown): number | null {
-  if (!error || typeof error !== "object") return null;
-  const record = error as Record<string, unknown>;
-  if (typeof record.status === "number") return record.status;
-  if (typeof record.statusCode === "number") return record.statusCode;
-  const response = record.response;
-  if (response && typeof response === "object") {
-    const status = (response as Record<string, unknown>).status;
-    if (typeof status === "number") return status;
+function parseJsonLoose(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return value;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return value;
+  }
+}
+
+function asNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function extractHttpStatusFromPayload(payload: unknown, depth = 0): number | null {
+  if (depth > 4) return null;
+  const parsed = parseJsonLoose(payload);
+  if (!isRecord(parsed)) return null;
+  for (const key of ["status", "statusCode", "httpStatus", "code"]) {
+    const candidate = parsed[key];
+    if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate;
+    }
+  }
+  for (const key of ["error", "response", "data", "cause"]) {
+    if (parsed[key] !== undefined) {
+      const nested = extractHttpStatusFromPayload(parsed[key], depth + 1);
+      if (nested !== null) return nested;
+    }
   }
   return null;
 }
 
-/** Classify provider SDK / network failures into actionable, UI-friendly errors. */
+function extractMessageFromPayload(payload: unknown, depth = 0): string | null {
+  if (depth > 5) return null;
+  const parsed = parseJsonLoose(payload);
+  if (typeof parsed === "string") {
+    const text = asNonEmptyString(parsed);
+    return text;
+  }
+  if (parsed instanceof Error) {
+    return extractMessageFromPayload(parsed.message, depth + 1) ?? asNonEmptyString(parsed.message);
+  }
+  if (!isRecord(parsed)) return null;
+
+  const directKeys = ["message", "error_description", "detail", "msg", "error_message"];
+  for (const key of directKeys) {
+    const value = parsed[key];
+    if (typeof value === "string" && value.trim()) {
+      const nested = parseJsonLoose(value);
+      if (nested !== value) {
+        const parsedNested = extractMessageFromPayload(nested, depth + 1);
+        if (parsedNested) return parsedNested;
+      }
+      return value.trim();
+    }
+    if (isRecord(value)) {
+      const nested = extractMessageFromPayload(value, depth + 1);
+      if (nested) return nested;
+    }
+  }
+
+  if (parsed["error"] !== undefined) {
+    const nested = extractMessageFromPayload(parsed["error"], depth + 1);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+function extractUpstreamError(error: unknown): UpstreamErrorInfo {
+  const record: Record<string, unknown> = isRecord(error)
+    ? (error as Record<string, unknown>)
+    : {};
+  const rawMessage = asNonEmptyString(record.message) ?? (error instanceof Error ? asNonEmptyString(error.message) : null);
+  const parsedMessage = rawMessage ? parseJsonLoose(rawMessage) : null;
+  const responseRecord = isRecord(record.response) ? record.response : null;
+
+  let status: number | null = null;
+  const directStatus = record.status ?? record.statusCode ?? responseRecord?.status;
+  if (typeof directStatus === "number" && Number.isInteger(directStatus) && directStatus >= 100 && directStatus <= 599) {
+    status = directStatus;
+  }
+  if (status === null) status = extractHttpStatusFromPayload(parsedMessage);
+  if (status === null && record.error !== undefined) status = extractHttpStatusFromPayload(record.error);
+  if (status === null && responseRecord) status = extractHttpStatusFromPayload(responseRecord);
+
+  let message: string | null = null;
+  if (record.error !== undefined) message = extractMessageFromPayload(record.error);
+  if (!message && responseRecord) {
+    message = extractMessageFromPayload(responseRecord.data) ?? extractMessageFromPayload(responseRecord);
+  }
+  if (!message && rawMessage) {
+    message = extractMessageFromPayload(parsedMessage) ?? rawMessage;
+  }
+  if (!message && record.cause !== undefined) {
+    message = extractMessageFromPayload(record.cause);
+  }
+  if (!message && error !== null && !isRecord(error)) {
+    message = extractMessageFromPayload(error);
+  }
+
+  const codeCandidates = [record.code, isRecord(record.error) ? record.error.code : undefined, responseRecord?.code];
+  const typeCandidates = [record.type, isRecord(record.error) ? record.error.type : undefined, responseRecord?.type];
+  const code = codeCandidates.map(asNonEmptyString).find((value): value is string => Boolean(value)) ?? null;
+  const type = typeCandidates.map(asNonEmptyString).find((value): value is string => Boolean(value)) ?? null;
+
+  const rawChunks: string[] = [];
+  if (rawMessage) rawChunks.push(rawMessage);
+  if (record.error !== undefined) rawChunks.push(safeJsonStringify(record.error));
+  if (responseRecord && responseRecord !== record.error) rawChunks.push(safeJsonStringify(responseRecord));
+  if (record.cause !== undefined) {
+    const causeText = record.cause instanceof Error ? record.cause.message : safeJsonStringify(record.cause);
+    if (causeText) rawChunks.push(causeText);
+  }
+  if (rawChunks.length === 0) rawChunks.push(safeJsonStringify(error));
+  const raw = rawChunks.filter((chunk, index) => chunk && rawChunks.indexOf(chunk) === index).join(" | ").trim();
+
+  return { status, message, raw, code, type };
+}
+
+function formatUpstreamSuffix(info: UpstreamErrorInfo): string {
+  const statusText = info.status !== null ? `HTTP ${info.status}` : "no HTTP status";
+  const detail = info.message ?? (info.raw || "no upstream error message");
+  return ` Upstream error: ${statusText} — ${detail}`;
+}
+
+function buildProviderFailure(
+  provider: LlmProvider,
+  code: AgentErrorCode,
+  baseMessage: string,
+  httpStatus: number,
+  hint: string,
+  info: UpstreamErrorInfo,
+): AgentOrchestratorError {
+  return new AgentOrchestratorError(code, `${baseMessage}${formatUpstreamSuffix(info)}`, httpStatus, hint, {
+    upstreamStatus: info.status,
+    upstreamMessage: info.message,
+    rawUpstreamError: info.raw || null,
+  });
+}
+
+/**
+ * Classify provider SDK / network failures into actionable, UI-friendly errors.
+ *
+ * Safety rule: classification is driven by the actual HTTP status and exact
+ * structured provider error fields/messages. Unknown errors are never inferred
+ * from loose status-code substrings, and every mapped error carries the exact
+ * raw upstream HTTP status + upstream error message (also persisted in traces).
+ * `provider` is kept for neutral typing compatibility.
+ */
 function mapProviderError(error: unknown, provider: LlmProvider): AgentOrchestratorError {
   if (error instanceof AgentOrchestratorError) return error;
-  const status = getErrorStatus(error);
-  const raw = extractErrorText(error).trim();
-  const haystack = raw.toLowerCase();
-  const preview = raw.replace(/\s+/g, " ").slice(0, 280);
+  const info = extractUpstreamError(error);
+  const status = info.status;
   const providerName = provider === "deepseek" ? "DeepSeek" : "Gemini";
-  const model = provider === "deepseek" ? DEEPSEEK_MODEL : GEMINI_MODEL;
+  const model = provider === "deepseek" ? getDeepSeekConfig().model : GEMINI_MODEL;
+  const messageLower = (info.message ?? "").toLowerCase();
+  const rawLower = info.raw.toLowerCase();
+  const codeTypeLower = `${info.code ?? ""} ${info.type ?? ""}`.toLowerCase();
+  const errorNameLower = error instanceof Error ? error.name.toLowerCase() : "";
+
   const keyHint =
     provider === "deepseek"
       ? "Set a valid DEEPSEEK_API_KEY (or OPENAI_API_KEY) in .env / .env.local and restart the server. If you only have a Gemini key, GEMINI_API_KEY is used automatically as a fallback."
       : "Set a valid GEMINI_API_KEY in .env / .env.local and restart the server.";
 
-  if (
-    status === 401 ||
-    status === 403 ||
-    /api key not valid|api_key_invalid|invalid api key|api key expired|permission_denied|unauthenticated|authenticationerror|permissiondeniederror|\b401\b|\b403\b/.test(
-      haystack,
-    )
-  ) {
-    return new AgentOrchestratorError(
+  const authMessageMatch =
+    /api key not valid|api_key_invalid|invalid api key|incorrect api key|api key expired|api key is invalid|authentication fails|unauthenticated|permission_denied|permissiondenied/.test(
+      messageLower,
+    ) ||
+    /invalid_api_key|authentication_error|permission_denied|permissiondenied|unauthenticated/.test(codeTypeLower);
+  const authStatus = status === 401 || status === 403;
+  const authFallback = (status === null || status === 400 || status === 403) && authMessageMatch;
+  if (authStatus || authFallback) {
+    return buildProviderFailure(
+      provider,
       "INVALID_API_KEY",
       `${providerName} rejected the configured API key (authentication/permission error).`,
       502,
       keyHint,
+      info,
     );
   }
 
-  if (
-    status === 402 ||
-    status === 429 ||
-    /insufficient balance|insufficient_quota|insufficient quota|resource_exhausted|rate limit|quota|too many requests|exceeded your current quota|billing|\b402\b|\b429\b/.test(
-      haystack,
-    )
-  ) {
+  const quotaMessageMatch =
+    /insufficient balance|insufficient_quota|insufficient quota|resource_exhausted|rate limit|rate_limit|too many requests|quota exceeded|exceeded your current quota|billing|credit balance/.test(
+      messageLower,
+    ) ||
+    /insufficient_quota|insufficient_balance|rate_limit_exceeded|resource_exhausted|too_many_requests|billing/.test(codeTypeLower);
+  if (status === 402 || status === 429 || ((status === null || status === 400) && quotaMessageMatch)) {
     const code: AgentErrorCode = provider === "deepseek" ? "DEEPSEEK_RATE_LIMITED" : "GEMINI_RATE_LIMITED";
-    return new AgentOrchestratorError(
+    return buildProviderFailure(
+      provider,
       code,
       `${providerName} quota, credit balance, or rate limit exceeded for ${model}.`,
       429,
       `Wait 30-60 seconds and retry the audit. Check your ${providerName} account balance / billing and usage limits.${
         provider === "deepseek" ? " You can also configure GEMINI_API_KEY as an automatic fallback provider." : ""
       }`,
+      info,
     );
   }
 
-  if (
-    status === 404 ||
-    /is not found for api version|model.*not found|not_found|unknown model|does not exist|\b404\b/.test(haystack)
-  ) {
+  const modelMessageMatch =
+    /is not found for api version|model[^\n]{0,80}(not found|does not exist|doesn't exist|not exist|not available|unknown|unsupported|not supported|not exist)|unknown model|no such model/.test(
+      messageLower,
+    ) || /model_not_found/.test(codeTypeLower);
+  if (modelMessageMatch && (status === null || status === 400 || status === 404)) {
     const code: AgentErrorCode = provider === "deepseek" ? "DEEPSEEK_MODEL_UNAVAILABLE" : "GEMINI_MODEL_UNAVAILABLE";
-    return new AgentOrchestratorError(
+    return buildProviderFailure(
+      provider,
       code,
       `The configured ${providerName} model (${model}) is not available for this API key.`,
       502,
       `Confirm ${providerName} model ${model} is available for your account, then retry the audit.`,
+      info,
     );
   }
 
-  if (
-    /fetch failed|econnrefused|econnreset|etimedout|enotfound|eai_again|socket|network|timeout|und_err|aborted|connection error|apiconnectionerror|apiconnectiontimeouterror/.test(
-      haystack,
-    )
-  ) {
+  const networkMessageMatch =
+    /fetch failed|econnrefused|econnreset|etimedout|enotfound|eai_again|getaddrinfo|socket hang up|network error|timed out|timeout|und_err|request aborted|connection error|apiconnection/.test(
+      `${messageLower} ${rawLower}`,
+    ) || /apiconnection/.test(errorNameLower);
+  if (status === null && networkMessageMatch) {
     const code: AgentErrorCode = provider === "deepseek" ? "DEEPSEEK_NETWORK_ERROR" : "GEMINI_NETWORK_ERROR";
-    return new AgentOrchestratorError(
+    return buildProviderFailure(
+      provider,
       code,
       `Could not reach the ${providerName} API (network error or timeout).`,
       503,
       "Check the server's outbound internet connection / proxy settings and retry the audit.",
+      info,
     );
   }
 
   const code: AgentErrorCode = provider === "deepseek" ? "DEEPSEEK_API_ERROR" : "GEMINI_API_ERROR";
-  return new AgentOrchestratorError(
+  return buildProviderFailure(
+    provider,
     code,
-    `${providerName} API call failed: ${preview || "unknown error"}`,
+    `${providerName} API call failed.`,
     502,
-    `Retry the audit. If the error persists, verify your ${providerName} API key and service status.`,
+    `Retry the audit. If the error persists, verify your ${providerName} API key, base URL/model configuration and service status.`,
+    info,
   );
 }
 
@@ -644,9 +809,10 @@ function readDeepSeekReasoning(message: unknown): string {
 
 async function runDeepSeekAttempt(invoice: AuditInvoiceContext, apiKey: string): Promise<{ turns: number }> {
   const writer = await createStepWriter(invoice.id, "deepseek");
+  const { baseURL, model } = getDeepSeekConfig();
   const client = new OpenAI({
     apiKey,
-    baseURL: DEEPSEEK_BASE_URL,
+    baseURL,
     timeout: 60_000,
     maxRetries: 1,
   });
@@ -667,7 +833,7 @@ async function runDeepSeekAttempt(invoice: AuditInvoiceContext, apiKey: string):
     let completion;
     try {
       completion = await client.chat.completions.create({
-        model: DEEPSEEK_MODEL,
+        model,
         messages,
         tools: OPENAI_TOOL_DEFINITIONS,
         tool_choice: "auto",
@@ -683,7 +849,7 @@ async function runDeepSeekAttempt(invoice: AuditInvoiceContext, apiKey: string):
     if (!message) {
       throw new AgentOrchestratorError(
         "EMPTY_MODEL_RESPONSE",
-        `DeepSeek (${DEEPSEEK_MODEL}) returned an empty response.`,
+        `DeepSeek (${model}) returned an empty response.`,
         502,
         "Retry the audit. If the response keeps being empty, verify the DeepSeek API status.",
       );
@@ -784,10 +950,10 @@ async function runDeepSeekAttempt(invoice: AuditInvoiceContext, apiKey: string):
   if (!staged) {
     throw new AgentOrchestratorError(
       "AGENT_DID_NOT_STAGE",
-      `DeepSeek (${DEEPSEEK_MODEL}) finished ${turns} turn(s) without calling stageDisbursementForApproval, so nothing was staged for human review.`,
+      `DeepSeek (${model}) finished ${turns} turn(s) without calling stageDisbursementForApproval, so nothing was staged for human review.`,
       502,
       nudgeCount > 0
-        ? "Retry the audit. If the model keeps replying without tool calls, verify that your DeepSeek API key can access deepseek-chat with function calling enabled."
+        ? `Retry the audit. If the model keeps replying without tool calls, verify that your DeepSeek API key can access ${model} with function calling enabled.`
         : "Retry the audit. If the issue persists, check the execution trace for tool errors.",
     );
   }
@@ -813,7 +979,9 @@ async function runGeminiAttempt(
     });
   }
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = apiKey.startsWith("AQ.")
+    ? new GoogleGenAI({ vertexai: true, apiKey })
+    : new GoogleGenAI({ apiKey });
   const contents: Content[] = [{ role: "user", parts: [{ text: buildAuditPrompt(invoice) }] }];
 
   let staged = false;
@@ -1055,6 +1223,7 @@ export async function runAutonomousAudit(invoiceId: string): Promise<AuditRunRes
     throw new AgentOrchestratorError("MISSING_API_KEY", message, 503, hint);
   }
 
+  const deepseekConfig = getDeepSeekConfig();
   let activeProvider: LlmProvider = deepseekKey ? "deepseek" : "gemini";
   let deepseekFailure: AgentOrchestratorError | null = null;
 
@@ -1062,7 +1231,7 @@ export async function runAutonomousAudit(invoiceId: string): Promise<AuditRunRes
     if (deepseekKey) {
       try {
         const outcome = await runDeepSeekAttempt(invoice, deepseekKey);
-        return await buildAuditResult(invoiceId, outcome.turns, "deepseek", DEEPSEEK_MODEL, false);
+        return await buildAuditResult(invoiceId, outcome.turns, "deepseek", deepseekConfig.model, false);
       } catch (error) {
         const failure = normalizeFailure(error, "deepseek");
         deepseekFailure = failure;
@@ -1090,7 +1259,7 @@ export async function runAutonomousAudit(invoiceId: string): Promise<AuditRunRes
     activeProvider = "gemini";
     const fallbackUsed = Boolean(deepseekFailure) || !deepseekKey;
     const preamble = deepseekFailure
-      ? `Primary provider DeepSeek (${DEEPSEEK_MODEL}) failed [${deepseekFailure.code}]: ${deepseekFailure.message} Automatically falling back to Gemini (${GEMINI_MODEL}); partial DeepSeek steps were cleared and the invoice was reset to AUDITING before restarting the audit from scratch.`
+      ? `Primary provider DeepSeek (${deepseekConfig.model}) failed [${deepseekFailure.code}]: ${deepseekFailure.message} Automatically falling back to Gemini (${GEMINI_MODEL}); partial DeepSeek steps were cleared and the invoice was reset to AUDITING before restarting the audit from scratch.`
       : undefined;
 
     if (!geminiKey) {
@@ -1113,6 +1282,11 @@ export async function runAutonomousAudit(invoiceId: string): Promise<AuditRunRes
           `DeepSeek primary provider failed (${deepseekFailure.code}: ${deepseekFailure.message}) and Gemini fallback also failed (${geminiFailure.code}: ${geminiFailure.message}).`,
           geminiFailure.httpStatus,
           `${geminiFailure.hint} DeepSeek primary error: ${deepseekFailure.message}`,
+          {
+            upstreamStatus: geminiFailure.upstreamStatus,
+            upstreamMessage: geminiFailure.upstreamMessage,
+            rawUpstreamError: geminiFailure.rawUpstreamError,
+          },
         );
       }
       throw geminiFailure;
@@ -1131,7 +1305,20 @@ export async function runAutonomousAudit(invoiceId: string): Promise<AuditRunRes
           message: failure.message,
           hint: failure.hint,
           provider: activeProvider,
-          ...(deepseekFailure ? { deepseekFailure: { code: deepseekFailure.code, message: deepseekFailure.message } } : {}),
+          upstreamStatus: failure.upstreamStatus,
+          upstreamMessage: failure.upstreamMessage,
+          rawUpstreamError: failure.rawUpstreamError,
+          ...(deepseekFailure
+            ? {
+                deepseekFailure: {
+                  code: deepseekFailure.code,
+                  message: deepseekFailure.message,
+                  upstreamStatus: deepseekFailure.upstreamStatus,
+                  upstreamMessage: deepseekFailure.upstreamMessage,
+                  rawUpstreamError: deepseekFailure.rawUpstreamError,
+                },
+              }
+            : {}),
         }),
         durationMs: Date.now() - runStartedAt,
       });

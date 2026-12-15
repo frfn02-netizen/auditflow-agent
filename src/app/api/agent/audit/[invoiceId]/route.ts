@@ -146,16 +146,18 @@ export async function POST(request: Request, context: { params: Promise<{ invoic
     );
   } catch (error) {
     if (error instanceof AgentOrchestratorError) {
+      const payload = {
+        error: error.message,
+        code: error.code,
+        hint: error.hint,
+        ...(error.upstreamStatus !== null ? { upstreamStatus: error.upstreamStatus } : {}),
+        ...(error.upstreamMessage ? { upstreamMessage: error.upstreamMessage } : {}),
+        ...(error.rawUpstreamError ? { rawUpstreamError: error.rawUpstreamError } : {}),
+      };
       if (error.code === "INVOICE_NOT_FOUND") {
-        return NextResponse.json(
-          { error: error.message, code: error.code, hint: error.hint },
-          { status: 404, headers: rateHeaders },
-        );
+        return NextResponse.json(payload, { status: 404, headers: rateHeaders });
       }
-      return NextResponse.json(
-        { error: error.message, code: error.code, hint: error.hint },
-        { status: error.httpStatus, headers: rateHeaders },
-      );
+      return NextResponse.json(payload, { status: error.httpStatus, headers: rateHeaders });
     }
     console.error(`POST /api/agent/audit/${invoiceId} failed:`, error);
     return NextResponse.json(

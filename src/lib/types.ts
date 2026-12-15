@@ -162,4 +162,7 @@ export interface ApiErrorBody {
   code?: string;
   hint?: string;
   details?: string;
+  upstreamStatus?: number;
+  upstreamMessage?: string;
+  rawUpstreamError?: string;
 }
