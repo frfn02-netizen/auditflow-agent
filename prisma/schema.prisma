@@ -1,0 +1,115 @@
+// AuditFlow Agent — Prisma schema
+// Provider: SQLite (zero-config local + demo portability)
+//
+// Enum-like columns are stored as TEXT because SQLite has no native enum type.
+// Allowed values are documented inline and enforced with Zod at the API/agent boundary.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+/// Synthetic Indonesian B2B vendor master data.
+model Vendor {
+  id        String   @id @default(cuid())
+  name      String
+  /// Synthetic NPWP in format 00.000.000.0-000.000. NULL = missing NPWP (4% PPh 23 penalty).
+  npwp      String?
+  bankName  String
+  bankAccount String
+  /// LOW | MEDIUM | HIGH
+  riskTier  String   @default("LOW")
+  createdAt DateTime @default(now())
+
+  contracts Contract[]
+  invoices  Invoice[]
+}
+
+/// Vendor framework contract / purchase order ceiling.
+model Contract {
+  id              String   @id @default(cuid())
+  vendorId        String
+  contractNumber  String   @unique
+  /// IT_CONSULTING | LOGISTICS | CONSTRUCTION | MARKETING
+  serviceCategory String
+  /// Contract ceiling in IDR (gross).
+  maxBudget       Float
+  validUntil      DateTime
+  createdAt       DateTime @default(now())
+
+  vendor   Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  invoices Invoice[]
+}
+
+/// Vendor invoice submitted for autonomous compliance audit.
+/// NOTE: invoiceNumber is intentionally NOT unique — duplicate invoice numbers are a
+/// fraud signal that the agent must detect (double-billing), not a database error.
+model Invoice {
+  id            String   @id @default(cuid())
+  invoiceNumber String
+  vendorId      String
+  contractId    String
+  description   String
+  grossAmount   Float
+  /// PPh 23 withholding rate in percentage points: 2 (valid NPWP) or 4 (missing/invalid NPWP). 0 = not yet calculated.
+  taxRate       Float    @default(0)
+  taxDeducted   Float    @default(0)
+  netPayout     Float    @default(0)
+  /// PENDING | AUDITING | AWAITING_HUMAN_APPROVAL | APPROVED | REJECTED | DISBURSED
+  status        String   @default("PENDING")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  vendor    Vendor    @relation(fields: [vendorId], references: [id], onDelete: Cascade)
+  contract  Contract  @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  logs      AgentExecutionLog[]
+  approval  DisbursementApproval?
+}
+
+/// Append-only audit trail of every agent reasoning step, tool call, tool result,
+/// human decision and disbursement execution.
+model AgentExecutionLog {
+  id            String   @id @default(cuid())
+  invoiceId     String
+  stepOrder     Int
+  /// REASONING | TOOL_CALL | TOOL_RESULT | HITL_GATE | EXECUTION
+  phase         String
+  thoughtProcess String
+  toolName      String?
+  /// JSON string payload (also accepts plain text).
+  toolInput     String?
+  /// JSON string payload (also accepts plain text).
+  toolOutput    String?
+  durationMs    Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId, stepOrder])
+}
+
+/// Human-in-the-Loop compliance gate. One approval gate per invoice.
+model DisbursementApproval {
+  id                   String    @id @default(cuid())
+  invoiceId            String    @unique
+  /// LOW | MEDIUM | HIGH
+  riskLevel            String
+  /// JSON array of { code, severity, message } anomaly flags.
+  anomalyFlags         String    @default("[]")
+  recommendedNetPayout Float
+  aiSummary            String
+  reviewerName         String?
+  /// PENDING | APPROVED | REJECTED
+  decision             String    @default("PENDING")
+  overrideNotes        String?
+  webhookReceiptId     String?
+  decidedAt            DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+}
