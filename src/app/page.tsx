@@ -174,11 +174,24 @@ export default function DashboardPage() {
             hint: err.hint,
           });
         } else {
-          const ok = data as { invoice: InvoiceDTO; turns: number };
+          const ok = data as {
+            invoice: InvoiceDTO;
+            turns: number;
+            provider?: string;
+            model?: string;
+            fallbackUsed?: boolean;
+          };
+          const providerLabel =
+            ok.provider === "deepseek"
+              ? `DeepSeek (${ok.model ?? "deepseek-chat"})`
+              : ok.provider === "gemini"
+                ? `Gemini (${ok.model ?? "gemini-2.5-flash"})`
+                : "the AI agent";
+          const fallbackNote = ok.fallbackUsed && ok.provider === "gemini" ? " · automatic fallback" : "";
           setBanner({
             tone: "info",
             title: `Audit staged at Human-in-the-Loop gate · ${ok.invoice.invoiceNumber}`,
-            message: `${ok.invoice.vendor.name} · Risk ${ok.invoice.approval?.riskLevel ?? "?"} · Net payout ${formatRupiah(ok.invoice.netPayout)}. Review the anomalies and authorize or reject the disbursement in the compliance gate.`,
+            message: `Executed by ${providerLabel}${fallbackNote} · ${ok.invoice.vendor.name} · Risk ${ok.invoice.approval?.riskLevel ?? "?"} · Net payout ${formatRupiah(ok.invoice.netPayout)}. Review the anomalies and authorize or reject the disbursement in the compliance gate.`,
           });
         }
       } catch (error) {
@@ -392,8 +405,8 @@ export default function DashboardPage() {
 
         <footer className="flex flex-col items-start justify-between gap-1 pb-2 pt-1 text-[11px] text-slate-400 sm:flex-row sm:items-center">
           <span>
-            AuditFlow Agent · Gemini 2.5 Flash function calling + 3 deterministic compliance tools · Human-in-the-Loop
-            gate enforced before any payout.
+            AuditFlow Agent · DeepSeek (deepseek-chat) function calling with Gemini 2.5 Flash fallback + 3
+            deterministic compliance tools · Human-in-the-Loop gate enforced before any payout.
           </span>
           <span>100% synthetic dataset · simulated payment gateway · no real funds moved.</span>
         </footer>

@@ -23,6 +23,9 @@ export const LOG_PHASES = [
 ] as const;
 export type LogPhase = (typeof LOG_PHASES)[number];
 
+export const LLM_PROVIDERS = ["deepseek", "gemini"] as const;
+export type LlmProvider = (typeof LLM_PROVIDERS)[number];
+
 export const APPROVAL_DECISIONS = ["PENDING", "APPROVED", "REJECTED"] as const;
 export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number];
 
@@ -76,6 +79,7 @@ export interface ExecutionLogDTO {
   toolName: string | null;
   toolInput: unknown | null;
   toolOutput: unknown | null;
+  provider: string | null;
   durationMs: number;
   createdAt: string;
 }

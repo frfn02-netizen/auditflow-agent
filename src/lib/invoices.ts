@@ -87,6 +87,7 @@ export function toExecutionLogDTO(log: InvoiceWithRelations["logs"][number]): Ex
     toolName: log.toolName,
     toolInput: parseJsonPayload(log.toolInput),
     toolOutput: parseJsonPayload(log.toolOutput),
+    provider: log.provider,
     durationMs: log.durationMs,
     createdAt: log.createdAt.toISOString(),
   };

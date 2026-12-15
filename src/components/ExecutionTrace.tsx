@@ -96,10 +96,10 @@ export function ExecutionTrace({ invoice, isRunning }: ExecutionTraceProps) {
           isRunning || invoice.status === "AUDITING" ? (
             <div className="flex min-h-[360px] flex-col items-center justify-center rounded-xl border border-dashed border-sky-200 bg-sky-50/40 px-6 text-center">
               <Loader2 className="h-6 w-6 animate-spin text-sky-600" aria-hidden="true" />
-              <p className="mt-3 text-sm font-semibold text-slate-800">Gemini is decomposing the audit task…</p>
+              <p className="mt-3 text-sm font-semibold text-slate-800">The AI agent is decomposing the audit task…</p>
               <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500">
-                Reasoning steps, tool calls and tool results will stream into this timeline as the agent writes them to
-                the audit log.
+                DeepSeek (deepseek-chat) reasons first with automatic Gemini fallback. Provider metadata, tool calls and
+                tool results stream into this timeline as the agent writes them to the audit log.
               </p>
             </div>
           ) : (
@@ -165,6 +165,9 @@ export function ExecutionTrace({ invoice, isRunning }: ExecutionTraceProps) {
                             <span className="truncate">{log.toolName}</span>
                           </span>
                         ) : null}
+                        {log.provider ? (
+                          <ProviderBadge provider={log.provider} />
+                        ) : null}
                         <span className="ml-auto inline-flex shrink-0 items-center gap-1 font-mono text-[10px] tabular-nums text-slate-500">
                           <Timer className="h-3 w-3" aria-hidden="true" />
                           {log.durationMs} ms
@@ -199,6 +202,38 @@ export function ExecutionTrace({ invoice, isRunning }: ExecutionTraceProps) {
         )}
       </div>
     </section>
+  );
+}
+
+const PROVIDER_BADGE_META: Record<string, { label: string; title: string; className: string }> = {
+  deepseek: {
+    label: "DeepSeek",
+    title: "Executed by DeepSeek (deepseek-chat) — primary LLM provider",
+    className: "border-sky-200 bg-sky-50 text-sky-700",
+  },
+  gemini: {
+    label: "Gemini",
+    title: "Executed by Gemini (gemini-2.5-flash) — fallback LLM provider",
+    className: "border-violet-200 bg-violet-50 text-violet-700",
+  },
+};
+
+function ProviderBadge({ provider }: { provider: string }) {
+  const meta = PROVIDER_BADGE_META[provider];
+  if (!meta) {
+    return (
+      <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+        {provider}
+      </span>
+    );
+  }
+  return (
+    <span
+      title={meta.title}
+      className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${meta.className}`}
+    >
+      {meta.label}
+    </span>
   );
 }
 

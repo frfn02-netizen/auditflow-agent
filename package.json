@@ -22,6 +22,7 @@
     "@prisma/client": "^6.19.3",
     "lucide-react": "^1.91.0",
     "next": "16.5.1",
+    "openai": "^7.74.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "zod": "^4.6.7"

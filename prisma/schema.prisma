@@ -84,6 +84,8 @@ model AgentExecutionLog {
   toolInput     String?
   /// JSON string payload (also accepts plain text).
   toolOutput    String?
+  /// LLM provider that produced this step: deepseek | gemini | NULL (human/system/HITL).
+  provider      String?
   durationMs    Int      @default(0)
   createdAt     DateTime @default(now())
 
